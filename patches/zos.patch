@@ -1,0 +1,28 @@
+diff --git a/safetensors/Cargo.toml b/safetensors/Cargo.toml
+index 664cea3..777e8d5 100644
+--- a/safetensors/Cargo.toml
++++ b/safetensors/Cargo.toml
+@@ -33,10 +33,6 @@ tempfile = { version = "3", optional = true }
+ [target.'cfg(target_os = "macos")'.dependencies]
+ libc = "0.2"
+ 
+-[dev-dependencies]
+-criterion = "0.6"
+-memmap2 = "0.9"
+-proptest = "1.7"
+ 
+ [features]
+ default = ["std"]
+diff --git a/safetensors/src/tensor.rs b/safetensors/src/tensor.rs
+index 089d093..2359275 100644
+--- a/safetensors/src/tensor.rs
++++ b/safetensors/src/tensor.rs
+@@ -336,7 +336,7 @@ fn buffered_write_to_file<V: View>(
+         f.flush()?;
+     }
+ 
+-    temp.persist(path).map_err(|e| e.error)?;
++    temp.persist(path)?;
+ 
+     Ok(())
+ }

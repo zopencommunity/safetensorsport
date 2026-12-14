@@ -1,0 +1,319 @@
+# bump: safetensors-version /SAFETENSORS_VERSION="(.*)"/ https://github.com/safetensors/safetensors.git|*
+SAFETENSORS_VERSION="0.8.0"
+
+###
+### Build control file for the safetensors port
+###
+### PYO3 RUST EXTENSION PORT: Hugging Face's tensor serialization format
+### — the standard container for model weights in every LLM distribution.
+### Cross-compiled on LoP, linked on z/OS.
+###
+### z/OS notes:
+### - memmap2 is stubbed (files read into memory instead of mmap; z/OS
+###   mmap is not exposed to Rust here) — API-compatible.
+### - tempfile is stubbed (avoids rustix which has no z/OS support).
+### - pyo3 0.30 overlay with Zos in is_linking_libpython (libpython
+###   side-deck linked explicitly) and rpath suppressed (z/OS LIBPATH).
+###
+
+export ZOPEN_PROJECT_NAME="safetensors"
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_STABLE_URL="https://github.com/safetensors/safetensors.git"
+export ZOPEN_STABLE_TAG="v${SAFETENSORS_VERSION}"
+export ZOPEN_STABLE_DEPS="check_python coreutils numpy zoslib"
+export ZOPEN_DEV_URL="https://github.com/safetensors/safetensors.git"
+export ZOPEN_DEV_DEPS="check_python coreutils numpy zoslib"
+export ZOPEN_CATEGORIES="development library"
+export ZOPEN_RUNTIME_DEPS="check_python numpy"
+
+export ZOPEN_MAKE="zopen_custom_build"
+export ZOPEN_CHECK="zopen_check"
+export ZOPEN_INSTALL="zopen_install_all"
+export ZOPEN_COMP=skip
+export ZOPEN_BOOTSTRAP="skip"
+export ZOPEN_CONFIGURE="skip"
+
+export ZOPEN_PYTHON_VERSIONS="${ZOPEN_PYTHON_VERSIONS:-3.12}"
+export ZOPEN_PYTHON_3_12="${ZOPEN_PYTHON_3_12:-/usr/lpp/IBM/cyp/v3r12/pyz/bin/python3.12}"
+
+ZOS_CLANGXX="${ZOS_CLANGXX:-$(command -v clang++ 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang++)}"
+ZOS_CLANG="${ZOS_CLANG:-$(command -v clang 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang)}"
+ST_PYTHON_LIB="${ST_PYTHON_LIB:-/usr/lpp/IBM/cyp/v3r12/pyz/lib}"
+
+if [ -z "${ZOPEN_LOP_LIB}" ]; then
+  if [ -f "${MYDIR}/zopen-lop-lib" ]; then
+    ZOPEN_LOP_LIB="${MYDIR}/zopen-lop-lib"
+  else
+    printError "zopen-lop-lib not found (set ZOPEN_LOP_LIB)"
+    return 4
+  fi
+fi
+. "${ZOPEN_LOP_LIB}"
+
+ZOPEN_LOP_SUPPORT_DIR="${ZOPEN_LOP_SUPPORT_DIR:-$(dirname "${ZOPEN_LOP_LIB}")/lop-support}"
+
+zopen_get_version() {
+  echo "${SAFETENSORS_VERSION}"
+}
+
+zopen_init() {
+  # ensure pyproject.toml exists so zopen-build sees a valid Python project
+  if [ ! -f "pyproject.toml" ]; then
+    cat > pyproject.toml << 'PYEOF'
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "safetensors"
+version = "0.8.0"
+description = "Simple, safe way to store and distribute tensors"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+py-modules = []
+PYEOF
+    chtag -tc ISO8859-1 pyproject.toml 2>/dev/null
+  fi
+  if [ -f "_safetensors_rust.abi3.so" ] && [ -f "lib/libsafetensors_all.a" ]; then
+    echo "[INFO] Pre-built safetensors already present"
+    return 0
+  fi
+
+  lop_check || return 4
+
+  ST_PORT_DIR=$(cd .. && pwd)
+  echo "[INFO] Packaging safetensors sources for LoP..."
+  SRC_TARBALL="/tmp/safetensors_src_$$.tar"
+  GTAR="/home/haritha/zopen_23may/zopen/usr/local/altbin/tar"
+  [ -x "${GTAR}" ] || GTAR="$(command -v gtar 2>/dev/null || command -v tar 2>/dev/null || echo /bin/tar)"
+  "${GTAR}" cf "${SRC_TARBALL}" --exclude=.git --exclude=target --exclude=node_modules . || {
+    printError "failed to create source tarball"; return 4
+  }
+
+  ${LOP_SSH} "${LOP_HOST}" "rm -rf ${LOP_WORK_DIR} && mkdir -p ${LOP_WORK_DIR}" || return 4
+  lop_put_file "${SRC_TARBALL}" "${LOP_WORK_DIR}/src.tar" || { rm -f "${SRC_TARBALL}"; return 4; }
+  rm -f "${SRC_TARBALL}"
+
+  echo "[INFO] Building safetensors on LoP..."
+  if ! lop_safetensors_build; then
+    printError "safetensors build on LoP failed"
+    lop_cleanup
+    return 4
+  fi
+
+  mkdir -p lib
+  NOBJS=$(lop_rust_retrieve "lib/libsafetensors_all.a") || {
+    printError "object retrieval failed"
+    lop_cleanup
+    return 4
+  }
+  echo "[INFO] ${NOBJS} GOFF objects archived"
+  lop_cleanup force
+
+  # link the extension on z/OS
+  echo "[INFO] Linking _safetensors_rust.abi3.so on z/OS..."
+  cp "${ST_PYTHON_LIB}/libpython3.12.x" ./libpython3.12.x
+  chtag -r ./libpython3.12.x 2>/dev/null
+
+  cat > zopen_pyext_anchor.c <<'ANEOF'
+#ifdef __cplusplus
+extern "C" {
+#endif
+#include <stdint.h>
+extern void PyInit__safetensors_rust(void);
+void zopen_pyext_anchor_fn(void) { PyInit__safetensors_rust(); }
+#ifdef __cplusplus
+}
+#endif
+ANEOF
+  chtag -tc ISO8859-1 zopen_pyext_anchor.c 2>/dev/null
+  "${ZOS_CLANG}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -c zopen_pyext_anchor.c -o zopen_pyext_anchor.o || return 4
+
+  "${ZOS_CLANGXX}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -shared -o _safetensors_rust.abi3.so zopen_pyext_anchor.o \
+    lib/libsafetensors_all.a ./libpython3.12.x \
+    -L"${ZOSLIB_HOME}/lib" -lzoslib \
+    "${ZOPEN_LOP_SUPPORT_DIR}/zos_shims.o" || {
+    printError "failed to link _safetensors_rust.abi3.so"
+    return 4
+  }
+  rm -f ./libpython3.12.x zopen_pyext_anchor.c zopen_pyext_anchor.o
+  ls -lh _safetensors_rust.abi3.so
+  return 0
+}
+
+lop_safetensors_build() {
+  ${LOP_SSH} "${LOP_HOST}" \
+    WORK_DIR="${LOP_WORK_DIR}" \
+    RUSTC_BIN="${LOP_RUSTC}" \
+    CARGO_BIN="${LOP_CARGO}" \
+    CARGO_HOME_BIN="${LOP_CARGO_HOME_BIN}" \
+    RUST_TARGET_TRIPLE="${RUST_TARGET}" \
+    LLVM_AR_BIN="${LOP_LLVM_AR}" \
+    LLC_BIN="${LOP_LLC}" \
+    bash <<'LOP_ST_EOF'
+set -e
+cd "$WORK_DIR"
+mkdir -p src && tar xf src.tar -C src
+cd src
+
+# Workspace Cargo.toml with the z/OS crate overlays (the upstream repo
+# has no root manifest; the workspace is core + bindings/python)
+cat > Cargo.toml <<'WSEOF'
+[workspace]
+resolver = "2"
+members = ["safetensors", "bindings/python"]
+
+[patch.crates-io]
+pyo3 = { path = "/home/Harithamma-D/rust_overlays/pyo3-030-zos" }
+pyo3-build-config = { path = "/home/Harithamma-D/rust_overlays/pyo3-030-zos/pyo3-build-config" }
+pyo3-ffi = { path = "/home/Harithamma-D/rust_overlays/pyo3-030-zos/pyo3-ffi" }
+pyo3-macros = { path = "/home/Harithamma-D/rust_overlays/pyo3-030-zos/pyo3-macros" }
+pyo3-macros-backend = { path = "/home/Harithamma-D/rust_overlays/pyo3-030-zos/pyo3-macros-backend" }
+target-lexicon = { path = "/home/Harithamma-D/rust_overlays/target-lexicon-zos" }
+libc = { path = "/home/Harithamma-D/rust_overlays/libc-zos" }
+getrandom = { path = "/home/Harithamma-D/rust_overlays/getrandom-zos" }
+getrandom3 = { package = "getrandom", path = "/home/Harithamma-D/rust_overlays/getrandom3-zos" }
+getrandom4 = { package = "getrandom", path = "/home/Harithamma-D/rust_overlays/getrandom4-zos" }
+memmap2 = { path = "/home/Harithamma-D/rust_overlays/memmap2-zos" }
+tempfile = { path = "/home/Harithamma-D/rust_overlays/tempfile-zos" }
+WSEOF
+
+# z/OS source adjustments (recorded in patches/zos.patch)
+python3 - <<'PYEOF'
+import re
+# 1. drop dev-dependencies (pull rustix which has no z/OS support)
+for f in ["safetensors/Cargo.toml", "bindings/python/Cargo.toml"]:
+    s = open(f).read()
+    s = re.sub(r"\[dev-dependencies\].*?(?=\n\[|\Z)", "", s, flags=re.S)
+    open(f, "w").write(s)
+# 2. our tempfile stub persist() returns io::Error directly
+f = "safetensors/src/tensor.rs"
+s = open(f).read()
+s = s.replace("temp.persist(path).map_err(|e| e.error)?;", "temp.persist(path)?;")
+open(f, "w").write(s)
+print("z/OS source adjustments applied")
+PYEOF
+
+export PATH="$CARGO_HOME_BIN:$PATH"
+export RUSTC="$RUSTC_BIN"
+export PYO3_CONFIG_FILE="$WORK_DIR/pyo3-zos-config-abi3.txt"
+cat > "$PYO3_CONFIG_FILE" <<'PYCFG'
+implementation=CPython
+version=3.11
+abi3=true
+shared=true
+lib_name=python3.11
+lib_dir=/usr/lpp/IBM/cyp/v3r12/pyz/lib
+suppress_build_script_link_lines=true
+PYCFG
+export PYO3_NO_PYTHON=1
+
+echo "[LoP] cargo build --release safetensors-python"
+"$CARGO_BIN" build --release --target "$RUST_TARGET_TRIPLE" -p safetensors-python --lib --ignore-rust-version > /dev/null 2>&1 || true
+
+D=target/$RUST_TARGET_TRIPLE/release/deps
+ls $D/safetensors_rust.*.rcgu.o >/dev/null 2>&1 || { echo "[LoP] ERROR: python bindings objects missing"; exit 1; }
+
+SYSROOT=$("$RUSTC_BIN" --print sysroot)
+mkdir -p "$WORK_DIR/objflat"
+i=0
+for lib in "$D"/lib*.rlib; do
+  case "$(basename $lib)" in libsafetensors_python*|*.old) continue;; esac
+  d="$WORK_DIR/x$i"; mkdir -p "$d"
+  (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
+  i=$((i+1))
+done
+for lib in "$SYSROOT"/lib/rustlib/$RUST_TARGET_TRIPLE/lib/*.rlib; do
+  case "$lib" in *.old) continue;; esac
+  d="$WORK_DIR/x$i"; mkdir -p "$d"
+  (cd "$d" && "$LLVM_AR_BIN" x "$lib" 2>/dev/null || true)
+  i=$((i+1))
+done
+for st_d in "$WORK_DIR"/x*; do
+  [ -d "$st_d" ] || continue
+  for f in "$st_d"/*.o; do
+    [ -f "$f" ] || continue
+    m=$(xxd -p -l 2 "$f" 2>/dev/null || echo xx)
+    if [ "$m" = "4243" ]; then
+      "$LLC_BIN" -mtriple=$RUST_TARGET_TRIPLE -filetype=obj -o "$WORK_DIR/objflat/$(basename $st_d)_$(basename $f)" "$f"
+    elif [ "$m" = "03f0" ]; then
+      cp "$f" "$WORK_DIR/objflat/$(basename $st_d)_$(basename $f)"
+    fi
+  done
+done
+rm -rf "$WORK_DIR"/x*
+N=$(ls "$WORK_DIR"/objflat/*.o | wc -l)
+echo "[LoP] collected $N GOFF objects"
+tar czf "$WORK_DIR/objects.tar.gz" --owner=0 --group=0 --numeric-owner -C "$WORK_DIR/objflat" .
+echo "[LoP] LOP_SAFETENSORS_BUILD_DONE"
+LOP_ST_EOF
+}
+
+zopen_check() {
+  ST_PORT_DIR=$(cd .. && pwd)
+  # run with the SYSTEM Python (the venv triggers a pyo3 TLS crash)
+  (cd "${ST_PORT_DIR}/safetensors" && \
+    PYTHONPATH="${ST_PORT_DIR}/safetensors:${NUMPY_HOME:+${NUMPY_HOME}/lib/python}${NUMPY_HOME:+:}${PYTHONPATH}" \
+    LIBPATH=".:${ST_PYTHON_LIB}:${ZOSLIB_HOME}/lib:${NUMPY_HOME:+${NUMPY_HOME}/lib/python/numpy/_core:}${NUMPY_HOME:+${NUMPY_HOME}/lib/python/numpy/linalg:}${LIBPATH}" \
+    ${ZOPEN_PYTHON_3_12:-/usr/lpp/IBM/cyp/v3r12/pyz/bin/python3.12} "${ST_PORT_DIR}/patches/smoke_test.py") || return 1
+  return 0
+}
+
+zopen_check_results() {
+  dir="$1"
+  pfx="$2"
+  chk="$1/$2_check.log"
+  passed=$(grep -c "SMOKE_TOTAL=1 ok" "${chk}" 2>/dev/null); passed=${passed:-0}
+  runs=$(grep -c "SMOKE_TOTAL=" "${chk}" 2>/dev/null); runs=${runs:-0}
+  interpreters=$(grep -c "Running tests with Python" "${chk}" 2>/dev/null); interpreters=${interpreters:-0}
+  failures=$((runs - passed))
+  [ "${runs}" -lt "${interpreters}" ] && failures=$((failures + interpreters - runs))
+  echo "actualFailures:${failures}"
+  echo "totalTests:${runs}"
+  echo "expectedFailures:0"
+  echo "expectedTotalTests:1"
+}
+
+zopen_append_to_env() {
+  cat <<END
+if [ ! -z "\$ZOPEN_IN_ZOPEN_BUILD" ]; then
+  export ZOPEN_EXTRA_CFLAGS="\${ZOPEN_CFLAGS} -I\${PWD}/include"
+fi
+END
+}
+
+zopen_custom_build() {
+  # z/OS port: custom build - assemble the wheel from the linked .so
+  # and the pure-Python package sources
+  rm -rf dist; mkdir -p dist
+
+  ST_PORT_DIR=$(cd .. && pwd)
+  ST_SCRIPT="${ST_PORT_DIR}/patches/wheel_builder.py"
+  ST_PY_SRC="${ST_PORT_DIR}/patches/py_src"
+
+  python "${ST_SCRIPT}" _safetensors_rust.abi3.so "${ST_PY_SRC}" dist "safetensors-${SAFETENSORS_VERSION}" "cp312" || {
+    printError "wheel assembly failed"
+    return 1
+  }
+  return 0
+}
+
+zopen_install_all() {
+  mkdir -p "${ZOPEN_INSTALL_DIR}/lib/python/safetensors" "${ZOPEN_INSTALL_DIR}/bin"
+  cp _safetensors_rust.abi3.so "${ZOPEN_INSTALL_DIR}/lib/python/safetensors/"
+  ST_PORT_DIR=$(cd .. && pwd)
+  cp "${ST_PORT_DIR}"/patches/py_src/*.py "${ZOPEN_INSTALL_DIR}/lib/python/safetensors/"
+  cp "${ST_PORT_DIR}"/patches/py_src/__init__.pyi "${ZOPEN_INSTALL_DIR}/lib/python/safetensors/" 2>/dev/null
+  cp "${ST_PORT_DIR}"/patches/py_src/py.typed "${ZOPEN_INSTALL_DIR}/lib/python/safetensors/" 2>/dev/null
+  chmod 755 "${ZOPEN_INSTALL_DIR}/lib/python/safetensors/_safetensors_rust.abi3.so"
+  cat > "${ZOPEN_INSTALL_DIR}/bin/safetensors-env.sh" <<ENVEOF
+# source to use safetensors on z/OS
+export ST_HOME="\$(dirname \$(dirname \$(readlink -f \$0)))"
+export LIBPATH="\${ST_HOME}/lib/python/safetensors:/usr/lpp/IBM/cyp/v3r12/pyz/lib:\${ZOSLIB_HOME}/lib:\${LIBPATH}"
+export PYTHONPATH="\${ST_HOME}/lib/python:\${PYTHONPATH}"
+ENVEOF
+  return 0
+}

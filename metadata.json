@@ -1,0 +1,10 @@
+{
+  "product": "safetensors",
+  "version": "0.8.0",
+  "description": "Simple, safe way to store and distribute tensors (Hugging Face)",
+  "product_category": "library",
+  "maturiry": "stable",
+  "repository": "https://github.com/zopencommunity/safetensorsport",
+  "language": ["rust", "python"],
+  "tags": ["huggingface", "ml", "tensors"]
+}
