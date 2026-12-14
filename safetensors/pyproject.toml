@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "safetensors"
+version = "0.8.0"
+description = "Simple, safe way to store and distribute tensors"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+py-modules = []
