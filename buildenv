@@ -256,8 +256,8 @@ zopen_check() {
   ST_PORT_DIR=$(cd .. && pwd)
   # run with the SYSTEM Python (the venv triggers a pyo3 TLS crash)
   (cd "${ST_PORT_DIR}/safetensors" && \
-    PYTHONPATH="${ST_PORT_DIR}/safetensors:${NUMPY_HOME:+${NUMPY_HOME}/lib/python}${NUMPY_HOME:+:}${PYTHONPATH}" \
-    LIBPATH=".:${ST_PYTHON_LIB}:${ZOSLIB_HOME}/lib:${NUMPY_HOME:+${NUMPY_HOME}/lib/python/numpy/_core:}${NUMPY_HOME:+${NUMPY_HOME}/lib/python/numpy/linalg:}${LIBPATH}" \
+    PYTHONPATH="${ST_PORT_DIR}/safetensors:${NUMPY_HOME}/lib/python:${PYTHONPATH}" \
+    LIBPATH="${ST_PORT_DIR}/safetensors/safetensors:.:${ST_PYTHON_LIB}:${ZOSLIB_HOME}/lib:${NUMPY_HOME}/lib:${LIBPATH}" \
     ${ZOPEN_PYTHON_3_12:-/usr/lpp/IBM/cyp/v3r12/pyz/bin/python3.12} "${ST_PORT_DIR}/patches/smoke_test.py") || return 1
   return 0
 }
