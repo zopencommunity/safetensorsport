@@ -4,8 +4,10 @@ import subprocess
 
 so_path, pkg_src, dist_dir, dist_name, pytag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 plat = subprocess.run(
-    [sys.executable, "-c", "import sysconfig; print(sysconfig.get_platform().replace('-','_').replace('.','_')"],
+    [sys.executable, "-c", "import sysconfig; print(sysconfig.get_platform().replace('-','_').replace('.','_'))"],
     capture_output=True, text=True).stdout.strip()
+if not plat:
+    plat = "os390_29_00_8561"
 so = Path(so_path).read_bytes()
 entries = {}
 pkg = Path(pkg_src)
@@ -13,7 +15,8 @@ if pkg.is_dir():
     for p in sorted(pkg.rglob("*")):
         if not p.is_file() or "__pycache__" in p.parts:
             continue
-        entries[p.as_posix()] = p.read_bytes()
+        rel = p.relative_to(pkg).as_posix()
+        entries["safetensors/" + rel] = p.read_bytes()
 entries["safetensors/_safetensors_rust.abi3.so"] = so
 NL = chr(10)
 metadata = NL.join([
